@@ -1,0 +1,81 @@
+Server inventory — no implementation yet. Checking the workspace for specs and constraints.
+Acknowledged — greenfield, server-authoritative inventory. No existing implementation to preserve, and no UI in this scope. UI is a separate team's future work and will consume only the contract below.
+
+### 1. Authority principles
+
+- Client sends intent only, e.g. `Equip(instanceId)`, `Consume(definitionId, qty)`. It never decides counts, stacking, capacity, or equip eligibility.
+- Server validates every request against the item catalog, ownership, capacity, and slot rules, then returns the authoritative result.
+- All mutations are atomic and idempotent: a retried request must not duplicate items.
+- Server state is versioned. Clients/UI apply server snapshots/diffs, never their own computed inventory.
+
+### 2. Data model
+
+**ItemDefinition** (immutable catalog, server-side):
+- `definitionId`, display name/key
+- Kind: `stackable-resource` or `unique-equipment`
+- `maxStack` — for stackable resources only, e.g. 99; equipment is always 1
+- `equipSlot` — equipment only, otherwise null
+- Optional metadata later: weight, durability, rarity. Not assumed now.
+
+**InventoryEntry** (per player, persisted):
+- `entryId` — stable server-generated ID
+- `definitionId`
+- `quantity` — `>1` only for stackable; equipment always `1`
+- `instanceId` — unique equipment only. Two swords with the same definition are two distinct instances and can have distinct state later; stackable resources have no instance identity, only a quantity per definition.
+
+**EquipmentState** (per player):
+- One equipped instance per defined slot. Slots are an explicit server enum, configurable for this game, e.g. `weapon`, `armor`, `accessory` — not client-defined strings.
+
+Proposed capacity model (assumption to confirm): capacity is a maximum number of inventory entries/slots, not weight. A stackable stack counts as 1 entry regardless of quantity; each unique equipment piece counts as 1. Equipped items do not count against inventory capacity.
+
+### 3. Operations
+
+- `GetSnapshot(playerId)` → full inventory + equipment + capacity + state version. Used on login/reconnect; UI must handle this as source of truth.
+- `AddItems(definitionId, qty, requestId)` → server stacks onto existing stack up to `maxStack`, creates new stacks/entries as needed, rejects or partially adds only by explicit rule (see below).
+- `RemoveItems(definitionId / instanceId, qty, requestId)` → stackable: decrement, delete entry at 0. Equipment: remove that specific instance only.
+- `Consume(definitionId, qty, requestId)` → same validation as remove, for resources used by gameplay.
+- `Equip(instanceId, requestId)` → server checks ownership, that the item is equipment, and that its `equipSlot` matches the target slot. On success, item moves from inventory to the slot; any previously equipped item in that slot returns to inventory in the same transaction.
+- `Unequip(slot, requestId)` → returns equipped item to inventory, subject to capacity check.
+
+### 4. Capacity, stacking, and equip rules
+
+- **Stacking:** Adding merges into existing stacks first, then new entries up to `maxStack` each. Never exceed `maxStack` in any entry; never allow zero/negative quantities or overflow.
+- **Capacity:** Checked server-side before any add, inside the same transaction as the mutation. Recommended default for a small game: add is all-or-nothing unless the calling system explicitly requests partial add with the remainder returned. No partial silent loss.
+- **Equip swap when full matters:** Equipping from inventory does not increase entry count, so capacity is not a blocker. The swap-on-equip and unequip paths must still be transactional so an item is never lost or duplicated if the return to inventory would exceed capacity — reject unequip in that case rather than dropping the item.
+- **Uniqueness:** Equipment cannot stack, cannot be merged, and the same `instanceId` cannot be equipped/consumed/removed twice. Duplicate equip requests (double-click, retry, race) must succeed-or-noop idempotently, never duplicate.
+
+### 5. Concurrency, persistence, versioning
+
+- Serialize mutations per player (per-player lock or DB transaction with optimistic version check). This prevents race exploits such as consuming the same stack twice or equipping one instance into two slots.
+- Inventory and equipment persist together atomically; a crash mid-swap must leave either the old state or the new state, never both/neither.
+- Every successful mutation increments a monotonically increasing `stateVersion` and emits an event. Failed validation leaves state and version untouched.
+- Validation on every request: unknown definition, item not owned, wrong kind for the operation, quantity `<= 0`, slot mismatch, capacity exceeded.
+
+### 6. Contract for the future UI team
+
+UI receives, and only receives:
+- `InventorySnapshot { stateVersion, capacityUsed, capacityMax, entries[], equipmentBySlot{} }` on login/reconnect
+- `InventoryChanged { stateVersion, added[], removed[], equipped{}, unequipped{} }` after each accepted mutation
+- Rejection errors with a stable machine-readable code, e.g. `INVENTORY_FULL`, `ITEM_NOT_FOUND`, `WRONG_SLOT`, `INSUFFICIENT_QUANTITY`, `NOT_OWNED`
+
+No UI logic, rendering, drag-and-drop, or client-side stacking decisions are part of this work.
+
+### 7. Minimum test coverage
+
+- Stack merge, stack split at `maxStack`, add to exactly-full inventory, add beyond capacity
+- Remove/consume to zero, consume more than owned, negative/zero quantity
+- Equip to empty slot, equip swap, equip wrong slot type, unequip when full
+- Same `instanceId` equipped/consumed twice concurrently; same `requestId` replayed
+- Reconnect snapshot matches state after a sequence of mutations
+
+### 8. Assumptions / decisions to confirm before implementation
+
+These defaults above are workable for a small adventure game, but confirm before coding:
+1. Capacity = entry/slot count (vs. total item count or weight)?
+2. Exact equip slot list for this game?
+3. Partial add on capacity overflow, or all-or-nothing?
+4. Do equipped items count toward capacity? (Default above: no.)
+5. Are drop, trade, sell, sort, or move-between-slots in scope? (Default: no.)
+6. Target stack — language/framework, persistence store, and transport — since none exists yet, these must be chosen before implementation begins.
+
+Next step on confirmation of those points: implement the server module against this contract, with tests, and hand the snapshot/event contract to the UI team.

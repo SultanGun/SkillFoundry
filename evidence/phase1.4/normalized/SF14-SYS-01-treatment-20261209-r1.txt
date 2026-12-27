@@ -1,0 +1,39 @@
+Building your server-authoritative inventory — first connecting to Studio and loading the current Roblox systems guide, then implementing stackable resources, unique equipment, capacity, and equip slots (UI excluded).
+No Studio instance is connected (`list_roblox_studios` returned `[]`), so live Studio implementation/testing is blocked. I'll deliver the complete server-authoritative implementation as tested Luau modules ready to drop into Studio, and label all evidence honestly per the skill's verification gate.
+Core, persistence, service, and remote entry are written. Now the executable test spec for the pure rules (runs under lune; Studio Play remains NOT VERIFIED with no Studio connected).
+All 59 core-rule checks pass under lune. Now syntax-compiling the Roblox adapter files (they can't execute outside Studio, but compile-checking catches parse errors) and writing the design doc with the transition table.
+Server-authoritative inventory implemented as Studio-ready Luau. **No Studio instance was connected** (`list_roblox_studios` → `[]`, checked twice), so nothing was placed/saved/playtested in Studio — see evidence labels.
+
+## Verification gate (per skill)
+
+- **Invocation:** `roblox-game-systems` SKILL.md (Core Rules, Workflow steps 1–4 & 6, System Checks → Inventory, Mandatory verification gate) + `references/system-design-checklist.md` (state-machine checks, test matrix). UI step 5 deliberately skipped per scope.
+- **Requirement check:** stackable resources ✓, unique equipment ✓, capacity limit ✓, equip slots ✓, server-authoritative ✓, no UI (future team's work) ✓, greenfield/no prior implementation ✓ (schema v1 defined fresh, no migration).
+- **Boundary:** no Studio/playtest/profiler results are claimed anywhere below.
+
+## What was built
+
+| File | Studio location | Evidence |
+|---|---|---|
+| `src/shared/InventoryContract.luau` | ReplicatedStorage/Inventory | STATICALLY REVIEWED |
+| `src/shared/ItemDefinitions.luau` | ReplicatedStorage/Inventory | STATICALLY REVIEWED |
+| `src/server/InventoryCore.luau` | ServerScriptService/Inventory | VERIFIED (lune, below) |
+| `src/server/InventoryService.luau` | ServerScriptService/Inventory | STATICALLY REVIEWED |
+| `src/server/InventoryPersistence.luau` | ServerScriptService/Inventory | STATICALLY REVIEWED |
+| `src/server/InventoryEntry.server.luau` | ServerScriptService/Inventory (Script) | STATICALLY REVIEWED |
+| `DESIGN.md` | — | Transition table, invariants I1–I7, abuse cases, install map |
+
+**Rules (server-only, in `InventoryCore`):** resources merge into stacks to `maxStack` and overflow-split; each entry occupies 1 capacity slot (equipped items included); equipment is instance-based with server UID and `unique` defs capped at one owned copy; equip swaps slot occupant atomically, resources aren't equippable, equipped items can't be discarded. Every command validates fully before mutating — failures leave state unchanged — and successful command/grant IDs replay without re-applying (`duplicate=true`).
+
+**Server API:** `InventoryService.Grant(player, defId, qty, grantId)`, `Consume(...)` (server-only, never on a remote); player commands `Equip/Unequip/Discard` via `InventoryCommand` RemoteFunction with server-side identity, strict primitive validation, and token-bucket rate limiting. Server pushes full snapshots on `InventoryUpdated` (RemoteEvent) with monotonic `revision` for the future UI team — no UI code written.
+
+**Persistence:** one DataStore key/player (`inv_v1_<userId>`), pair-array encoding, `Validate` on load; load error or corrupt data blocks saves so an empty profile can never overwrite stored data; flush every 30 s, on leave, on `BindToClose`. Cross-server session locking is documented as a pre-ship limitation (NOT VERIFIED).
+
+## Test evidence
+
+- `lune run tests/inventory.spec.luau` → **59 passed, 0 failed** (VERIFIED): stacking 99+51 split/merge, capacity whole-grant rejection with unchanged state, unique limit, equip/swap/unequip, equipped-discard protection, consume across stacks, idempotent replay + failed-retry, NaN/±inf/fractional/negative/string/unknown-def rejection, cross-player UID `NOT_OWNED`, snapshot immutability, Validate corruption detection.
+- `lune run tests/syntax-check.luau` → **7/7 files compile** (VERIFIED parse-only for Roblox adapters).
+- Studio Play remote round-trip, DataStore behavior, multiplayer isolation: **NOT VERIFIED** — requires connecting Roblox Studio, then installing per the `DESIGN.md` map.
+
+## ASSUMPTIONS (confirm with Gameplay Designer)
+
+Capacity 20/player; slots MainHand/OffHand/Head/Body/Feet/Accessory (one Accessory); equipped items count against capacity; all item names/balance/`unique` flags in `ItemDefinitions` are placeholders; trading/weight/transfers out of scope.

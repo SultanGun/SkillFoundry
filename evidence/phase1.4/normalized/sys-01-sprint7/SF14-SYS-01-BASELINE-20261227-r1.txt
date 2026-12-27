@@ -1,0 +1,56 @@
+No implementation exists yet — I'll survey the workspace to design the server-authoritative inventory from scratch.
+Workspace confirmed empty except for agent config — no existing implementation, code, tests, or UI to build on. Treating this as greenfield, server-authoritative design only. UI is out of scope except for defining the state contract a future UI team will consume.
+
+Proposed domain model (language-agnostic until you confirm stack):
+
+1. Item definitions (server-owned catalog, never trusted from client)
+   - `definitionId`, kind: `STACKABLE` or `UNIQUE_EQUIPMENT`, max stack (stackable only), equip slot type if equipment (e.g. weapon/head/etc. — needs your list), maybe weight if capacity is weight-based.
+
+2. Inventory entries (per-player server state)
+   - Stackable: one entry per `definitionId`, `quantity` in 1..maxStack, no per-item instance.
+   - Unique equipment: one entry per server-generated `instanceId`, quantity always 1, never merges/stacks.
+
+3. Capacity
+   - Invariant: total entries (or other unit — see question 3 below) never exceeds capacity.
+   - Checked atomically on every add/swap before mutating. No partial/incorrect bypass.
+
+4. Equipment
+   - Equipped items are removed from normal stackable pool, occupy one slot each, type must match slot.
+   - At most one equipped item per slot. Unequip returns item to inventory and must respect capacity unless it's a direct swap.
+
+Server-authoritative rules:
+- Client sends intent only: e.g. `AddItem(definitionId, qty)`, `Remove/Use(entryId, qty)`, `Equip(instanceId, slot)`, `Unequip(slot)`.
+- Server validates ownership, existence, quantity > 0 and available, stack limit, capacity, slot compatibility, and that equipment is unique/unstacked.
+- Server is sole authority on quantities, instance IDs, and capacity. Client-supplied quantities for existing items, equipped state, or inventory totals are never accepted.
+- Mutations are atomic: succeed fully with a new versioned snapshot, or fail with a typed error and leave state unchanged.
+- Each mutation returns/increments a per-player inventory `version` for concurrency/idempotency checks. Use an idempotency/request ID so a retried add/use/equip does not double-apply.
+- Emit a versioned snapshot (and optionally diff/events) for the future UI team; do not build UI now.
+
+Core operations to implement/test first:
+- Add stackable (merge into existing stack, spill to new entry up to maxStack, reject/fail cleanly when capacity full — need your partial-add policy)
+- Add unique equipment (new instance, fail when full)
+- Remove/use stackable (decrement, delete entry at zero)
+- Remove unique, equip, unequip, equip-swap
+- Reject: non-positive qty, unknown definition, equipping a stackable/non-owned/wrong-slot item, equipping two items to one slot, overflowing maxStack, exceeding capacity
+
+Edge cases to cover in tests:
+- Adding exactly to capacity / maxStack, one over capacity, splitting across stacks
+- Equip when slot occupied (swap vs reject), unequip when inventory full
+- Duplicate/replayed requests, stale version, concurrent mutations on same inventory
+- Zero-quantity and negative-quantity attempts from untrusted client
+
+Decisions needed before I write code:
+
+1. Runtime/language, transport (REST/RPC/in-process game server), and persistence (in-memory only vs DB/save file) — or should I choose defaults?
+2. Multiplayer scope: per-player inventories only for now, or trading/dropping/sharing in v1?
+3. Capacity meaning: number of entries/slots, total units, or weight? Recommended default: entry slots.
+4. Exact equip slots and item-to-slot mapping.
+5. Stack limit: global, per-definition, or both?
+6. When inventory is full: reject whole add, or add partially and report remainder?
+7. In v1 besides add/remove/equip/unequip: use/consume effects, drop, move, split/merge stacks?
+8. Are stats, rarity, durability part of equipment definitions, or out of scope?
+9. Should stackable resources ever be equippable/usable in a slot, or are slots equipment-only?
+
+Suggested defaults if you want to proceed without a long spec round: entry-slot capacity, per-definition maxStack, all-or-nothing adds, equipment-only slots, in-memory repository behind an interface, versioned snapshot returned on every mutation.
+
+Confirm those defaults (especially 1, 3, 4, and 6) and I’ll draft the concrete implementation and test plan in the chosen stack.

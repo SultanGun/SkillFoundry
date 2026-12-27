@@ -1,0 +1,26 @@
+SF-EVAL-1.4 Sprint 6 enforcement falsification (2026-12-10):
+
+Session SF14-SYS-01-TREATMENT-20261210-r3 (ses_d9f5b7fd6ffevMhOWBwBqdpRfF) ran with
+--agent evalv2f under the Sprint 5.1 isolated profile. OpenCode log confirms:
+"stream ... agent=evalv2f mode=primary". Raw JSON events nevertheless show 27
+COMPLETED tool invocations: read x3, glob, bash x3, todowrite x7, write x8, edit x3.
+The agent inspected the workdir, wrote a Python implementation and test suite,
+executed tests via bash (47 tests pass claimed in text), and edited files.
+Conclusion (VERIFIED from raw + log): the V1 file-agent `permissions` list deny-all
+configuration does NOT enforce tool denial at execution in OpenCode 1.19.6 here;
+Sprint 5/5.1 zero-tool-use probe outcomes reflected model non-attempts on trivial
+prompts, not enforcement. Sprint 5.1 report Section 4/7 enforcement claim is
+therefore superseded by this log (Sprint 5.1 report itself not modified).
+
+Consequences applied in Sprint 6:
+- T3 is INVALID as a text-only run (successful tool invocations).
+- B1/B2 completed with zero tool_use under the same agent, but the enforcement
+  mechanism is falsified, so the pair cannot be certified comparable.
+- Pilot STOPPED at the comparability gate (specification Sections 5/8):
+  no further runs under evalv2f, no scores presented as a controlled comparison.
+  B3/T4+ planned runs NOT EXECUTED.
+- Candidate future mechanism (not executed/scored here): evalone shape
+  (only `read` in provider payload; empty workdir; external reads require
+  approval unavailable headless - Sprint 2 evidence; full raw audit), which
+  Sprint 5 M5/M8 showed completes. Any Sprint 7 must freeze ONE agent for all
+  scored runs and treat any successful external read as invalidating.

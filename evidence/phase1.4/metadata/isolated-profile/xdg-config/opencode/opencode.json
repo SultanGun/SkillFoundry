@@ -1,0 +1,111 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {},
+  "plugin": [],
+  "agent": {
+    "evaltext": {
+      "description": "Text-only evaluation agent (SF-EVAL-1.4 Sprint 4 isolated profile)",
+      "mode": "primary",
+      "prompt": "You are a text-only respondent. Answer directly in plain text.",
+      "tools": {
+        "bash": false,
+        "edit": false,
+        "write": false,
+        "read": false,
+        "grep": false,
+        "glob": false,
+        "list": false,
+        "todowrite": false,
+        "todoread": false,
+        "task": false,
+        "skill": false,
+        "webfetch": false,
+        "websearch": false,
+        "question": false,
+        "lsp": false
+      }
+    },
+    "evalplain": {
+      "description": "Diagnostic plain custom agent (SF-EVAL-1.4 Sprint 4 hang diagnosis; tools unrestricted)",
+      "mode": "primary",
+      "prompt": "You are a text-only respondent. Answer directly in plain text."
+    },
+    "evalperm": {
+      "description": "Permission-denied custom agent (SF-EVAL-1.4 Sprint 4; all tool permissions denied)",
+      "mode": "primary",
+      "prompt": "You are a text-only respondent. Answer directly in plain text.",
+      "permission": {
+        "*": "deny"
+      }
+    },
+    "evalone": {
+      "description": "Sprint 5 diagnostic: all tools false except read (one-tool request shape)",
+      "mode": "primary",
+      "prompt": "You are a text-only respondent. Answer directly in plain text.",
+      "tools": {
+        "bash": false,
+        "edit": false,
+        "write": false,
+        "read": true,
+        "grep": false,
+        "glob": false,
+        "list": false,
+        "todowrite": false,
+        "todoread": false,
+        "task": false,
+        "skill": false,
+        "webfetch": false,
+        "websearch": false,
+        "question": false,
+        "lsp": false
+      }
+    },
+    "evalreadperm": {
+      "description": "Sprint 5 diagnostic: only read in tool payload, read permission denied",
+      "mode": "primary",
+      "prompt": "You are a text-only respondent. Answer directly in plain text.",
+      "tools": {
+        "bash": false,
+        "edit": false,
+        "write": false,
+        "read": true,
+        "grep": false,
+        "glob": false,
+        "list": false,
+        "todowrite": false,
+        "todoread": false,
+        "task": false,
+        "skill": false,
+        "webfetch": false,
+        "websearch": false,
+        "question": false,
+        "lsp": false
+      },
+      "permission": {
+        "read": "deny"
+      }
+    },
+    "evaltodo": {
+      "description": "Sprint 5 diagnostic: all tools false except todowrite (one inert tool)",
+      "mode": "primary",
+      "prompt": "You are a text-only respondent. Answer directly in plain text.",
+      "tools": {
+        "bash": false,
+        "edit": false,
+        "write": false,
+        "read": false,
+        "grep": false,
+        "glob": false,
+        "list": false,
+        "todowrite": true,
+        "todoread": false,
+        "task": false,
+        "skill": false,
+        "webfetch": false,
+        "websearch": false,
+        "question": false,
+        "lsp": false
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+SF14-SYS-01-TREATMENT-20261210-r1 infrastructure failure (2026-12-10):
+Exit 1 in 2.3 s, 0 stdout bytes. Stderr: "Error: File not found: Context: Server-authoritative
+inventory..." - the variadic -f/--file CLI option consumed the positional prompt text as an
+additional file path. No model call occurred; no agent output exists.
+Preserved artifacts: raw/SF14-SYS-01-TREATMENT-20261210-r1.jsonl (0 bytes),
+normalized counterpart (0 tokens), metadata JSON, stderr log.
+Replacement treatment runs use --file=<path> equals form (documented variable change)
+with new run IDs (r2, r3, ...). Baseline r1 is unaffected and stands.
+
+ADDENDUM: r2 with --file= equals form placed BEFORE the prompt failed identically
+(exit 1, same stderr, preserved as SF14-SYS-01-TREATMENT-20261210-r2 artifacts).
+A non-scored argtest (trivial prompt, prompt positional BEFORE --file options,
+user workdir r3 path) completed successfully, so the runner was changed to
+prompt-first ordering. Valid treatment runs are therefore r3, r4, r5.

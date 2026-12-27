@@ -1,0 +1,31 @@
+Building your server-authoritative inventory — scaffolding stackable resources, unique gear, capacity, and equip slots.
+Workspace is empty — no existing code or stack constraints. I'll build a dependency-free Python implementation with a clear server/client boundary, then verify it with a full test suite.
+Core inventory and the authoritative service layer are written. Now adding the demo, tests, and the UI-team contract docs.
+All 47 tests pass. One cosmetic fix: the demo's "bob" wasn't a registered player, so it showed `unknown_player` instead of the intended cross-player rejection — fixing that, plus a small import cleanup.
+Implemented a complete server-authoritative inventory system from scratch (workspace was empty). Pure Python 3.10+ stdlib, no dependencies — no UI included, per the brief; instead the snapshot contract for the future UI team is documented.
+
+**Files created**
+- `game_inventory/models.py` — `ItemDefinition`, `ItemKind` (stackable/unique), `EquipSlot`, `ErrorCode`, `Result`
+- `game_inventory/inventory.py` — per-player `Inventory` aggregate enforcing all rules
+- `game_inventory/service.py` — `InventoryService`: trusted grants + validated client-command boundary
+- `game_inventory/catalog.py` — example server item catalogue (wood, potions, swords, shield, etc.)
+- `tests/test_inventory.py`, `tests/test_service.py` — 47 tests
+- `examples/demo.py`, `README.md` — walkthrough + full API contract
+
+**Domain rules**
+- Stackables merge into partial stacks first (by `max_stack_size`), then new slots; removal drains across stacks.
+- Uniques never stack — each grant mints a server-generated `instance_id`; duplicate instances rejected.
+- Capacity is slot-based (a stack = 1 slot, each unique = 1 slot); equipment slots are separate.
+- Equip slots: `weapon`, `off_hand`, `head`, `body`, `accessory`. Equipping over an occupied slot **swaps** the old item back into the freed slot (never fails for space, never loses items). Unequipping into a full inventory fails safely with the item still equipped; equipped items can't be discarded directly.
+- Every operation is all-or-nothing — failed grants/consumes change nothing, and a revision counter increments only on success.
+
+**Server-authoritative boundary** (`InventoryService`)
+- Clients send intents only (`equip`/`unequip`/`discard`/`drop_resource`); items enter solely via trusted server calls (`grant_item`, `consume_resource`). Client `grant` attempts → `command_not_allowed`.
+- Player identity comes from the authenticated session, not the payload (`player_mismatch` if they disagree; other players' items are simply not found).
+- Optional `command_id` idempotency (retries return the cached result, applied once) and `expected_revision` optimistic-concurrency (`stale_version`) protect against flaky networks and stale UI.
+- Malformed input (zero/negative/float/bool/string quantities, unknown items/commands) yields stable error codes, never exceptions or partial mutations.
+- Thread-safe per-inventory locking; `to_dict`/`from_dict` persistence fully re-validates invariants on load (catches duplicated instance IDs and other save tampering).
+
+**Verification:** `python -m unittest discover -s tests` → 47 tests pass (stacking, capacity atomicity, equip-swap under full inventory, invalid input, snapshot isolation, corrupt-save rejection, concurrent grants with exact capacity accounting, and all service security checks). `python examples/demo.py` shows loot → equip → swap → rejected cheat attempts end-to-end.
+
+Assumptions (documented in README, each changeable in one place): slot-based capacity, all-or-nothing grants, swap-on-equip, unequip-before-discard.

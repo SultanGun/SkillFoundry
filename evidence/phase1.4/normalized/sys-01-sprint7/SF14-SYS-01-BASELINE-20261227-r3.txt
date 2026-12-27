@@ -1,0 +1,78 @@
+Exploring your workspace to locate the full inventory spec and any existing scaffolding.
+Server-Authoritative Inventory Design Proposal
+
+Context and scope:
+- Greenfield design. No implementation exists yet to extend or preserve.
+- Server is the sole authority for inventory state. The client, and a future UI, can only request intended actions.
+- UI is out of scope and belongs to a separate future team. This work defines only the server domain, data model, operations, validation, and the contract a future UI would consume.
+- Keep it small and simple for a small adventure game. No trading, crafting, shop, weight system, client prediction, or drag-and-drop UI is assumed unless later specified.
+
+Core concepts:
+
+1. Item definitions vs. inventory items
+- ItemDefinition: static, server-owned configuration created by designers/data, never supplied by the client.
+  Examples of fields: definitionId, name key, category (resource, equipment, consumable if later required), stackable flag, maxStackSize if stackable, permitted equipment slot if equippable, level/character requirements if any.
+- Stackable resource entry: a quantity of one definition in one slot, e.g. 37x wood. No individually-tracked identity is needed beyond owner, definition, and quantity.
+- Unique equipment instance: one physical item, never stacked. Server-generated instanceId, definitionId, ownerId, server-rolled stats if applicable, and optional state such as durability if the game requires it. The client must never create, modify, or assert an instanceId's stats.
+
+2. Player inventory state
+- Owned and persisted server-side per character/player.
+- Capacity limit: an explicit maximum number of inventory slots, with the actual number to be decided. Expressed to a future UI as capacity and usedSlots.
+- Array/list of slots for resources and unequipped equipment.
+- Equipment map: equipped slot -> instanceId, separate from inventory slots.
+- A monotonically increasing state version for optimistic concurrency and to let a future UI detect stale snapshots.
+
+3. Server-authoritative operations
+The server exposes intent-based operations, not state mutations. A client request such as "equip this instance" or "use 3 of this resource" contains only an intent and identifiers. The server re-reads definitions and current state, validates everything, applies the change atomically, persists it, and returns the authoritative result.
+
+- GetInventory: returns a read-only snapshot for a future UI: capacity, slots, equipment, and state version.
+- AddItem (server-internal, used by loot, rewards, quests, or spawns):
+  - For stackable resources: fill existing stacks of the same definition up to maxStackSize first, then allocate new slots.
+  - For unique equipment: create a new server-side instance per slot.
+  - Validate definition exists and quantity is positive. This operation is normally trusted as server-originated, never directly client-originated.
+- RemoveItem / UseItem: require ownership, sufficient quantity, and, for consumables, any server-side use effect. Decrement or delete a stack atomically. Never trust a client-supplied resulting quantity.
+- EquipItem: require ownership of the instance, a compatible equipment slot for its definition, and any requirements. Move the instance from inventory to equipment. If the slot is occupied, perform an atomic swap back to inventory rather than deleting or duplicating either item.
+- UnequipItem: require the item to be equipped and a free inventory slot. Move it back.
+- Optional later, only if the game needs them: split stack, merge stacks, drop item. Not required for a minimal first version.
+
+4. Capacity and overflow rules
+- Proposed default: slot-based capacity, simpler to display in a future UI than weight.
+- Grants should be atomic where possible: either the full requested add succeeds, or it fails with CAPACITY_FULL and no partial/duplicated state occurs. If partial loot is ever desired, the server must return the exact remainder explicitly rather than silently dropping the excess.
+- The overflow destination (reject reward, leave in world, send to overflow storage) is a game-design decision to confirm before implementation.
+
+5. Equip slots
+- Server-defined equipment slot types, with the final list to confirm. Minimal candidates for a small adventure game: Weapon, Body/Armor, Accessory.
+- A definition declares which slot, if any, it can occupy. Equipment cannot go into an incompatible slot, and resources cannot be equipped.
+- Equipping does not bypass requirements such as character level, class, or stats. Those are checked server-side from authoritative character data.
+
+6. Validation, atomicity, and anti-duplication
+- Every mutation validates, in order: caller identity, ownership, item exists, definition exists, quantity > 0, stack compatibility, slot compatibility, requirements, and capacity.
+- All checks and the mutation happen in one transaction against current persisted state. No operation may rely on a client-provided snapshot.
+- Use an idempotency/request key per mutating request and optimistic locking via the state version, so retries or concurrent requests cannot duplicate unique equipment or resources.
+- Return specific error codes instead of generic failure: NOT_FOUND, NOT_OWNED, INSUFFICIENT_QUANTITY, CAPACITY_FULL, INCOMPATIBLE_SLOT, NOT_EQUIPPABLE, REQUIREMENT_NOT_MET. A future UI can map these to messages without making decisions itself.
+- Emit server events after a successful commit, e.g. ItemAdded, ItemRemoved, Equipped, Unequipped, InventoryChanged. A future UI subscribes to these; it does not compute them.
+
+7. Suggested server structure, technology-neutral
+- Definitions: server configuration/data for item types, stack limits, slots, and requirements.
+- Domain: pure rules for stacking, capacity, equipping, and swapping.
+- Application service: authorization, validation, transactions, idempotency, and event emission.
+- Persistence: repository for per-character inventory state, instances, and version.
+- API layer: thin handlers that accept intents and return authoritative snapshots/results.
+No client or UI logic sits in these layers.
+
+8. Contract for the future UI team
+- Snapshot DTO: capacity, usedSlots, version, stacks [{slot, definitionId, quantity, maxStackSize}], equipmentInstances [{instanceId, definitionId, equippedSlot, public stats/instance fields}].
+- The UI should render only server-provided fields, send intents by instanceId/stack identifier, and refresh from the returned snapshot or InventoryChanged event after each operation.
+- The UI must not calculate stacking, capacity, equip eligibility, or stats.
+
+Decisions needed before implementation:
+1. Exact capacity value, and whether capacity is slot count, weight, or both.
+2. Final equipment slot list.
+3. Per-resource stack limits and whether equipment instances have rolled stats or also durability.
+4. Overflow policy when inventory is full.
+5. Whether consumable use effects are in scope for the first iteration.
+6. Persistence store and server framework, since none exists yet.
+
+Test focus once implemented: stacking to max and overflow to a new slot, capacity boundary, unique equipment never stacking, equip to an occupied slot performing a swap, unequip when full, insufficient quantity, unowned or forged instanceId rejection, duplicate request replay, and concurrent mutations not duplicating items.
+
+No code, UI, or client changes are proposed in this step. The next step, after the decisions above are confirmed, is to implement the server domain and API described here.

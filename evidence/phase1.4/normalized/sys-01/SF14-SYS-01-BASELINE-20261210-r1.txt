@@ -1,0 +1,226 @@
+Server-Authoritative Inventory - Greenfield Design Proposal
+
+Context noted: No implementation exists yet. UI is out of scope and owned by a separate team. This design covers only the server domain, data, and API contract that a future UI can consume.
+
+1. GOALS AND NON-GOALS
+
+Goals:
+- Stackable resources stack under one entry up to a per-item maximum.
+- Unique equipment exists as individual instances, never stacks.
+- Hard capacity limit enforced by server.
+- One item per equip slot, validated by item definition.
+- Server is the only authority. Client sends intent only, never final state.
+- All mutations are atomic, validated, and auditable.
+
+Non-goals for this iteration:
+- UI, rendering, drag-and-drop UX
+- Trading, player-to-player transfer, market
+- Weight/encumbrance system, unless later decided capacity is weight-based
+- Durability, enchanting, item pricing/economy
+- Crafting consumption rules beyond generic remove/consume
+
+2. CORE ASSUMPTIONS - TO CONFIRM BEFORE CODING
+
+A. Capacity is slot-based, not weight-based. E.g. 20 entries per player.
+B. One entry = one stack of a stackable item, OR one unique item instance.
+C. Equipped items still occupy an inventory entry and count toward capacity. Equip/unequip only changes equipped location. This avoids duping/free-storage exploits and simplifies capacity checks. If product wants separate equipment storage, this must be changed explicitly.
+D. Stackable items have no per-instance identity. Unique items always have quantity 1.
+E. Consumables are treated as stackable resources for inventory purposes. Use/consume effect is another system; inventory only removes quantity.
+
+3. DOMAIN MODEL
+
+ItemDefinition - static, server-side catalog only, never sent trusted from client:
+- itemDefId: string, e.g. "wood", "health_potion", "iron_sword_001"
+- displayNameKey: string for future UI localization
+- stackable: bool
+- maxStackSize: int, required if stackable, e.g. wood 99, potion 10. Must be 1 if not stackable.
+- allowedEquipSlots: list of EquipSlot, empty if not equippable
+- twoHanded: bool, false for v1, reserved to avoid redesign
+- tags: list, e.g. ["resource", "consumable", "weapon"]
+
+EquipSlot enum for v1 - keep small:
+- MAIN_HAND
+- OFF_HAND
+- HEAD
+- BODY
+- FEET
+- ACCESSORY
+
+InventoryEntry - one occupied slot:
+- entryId: server-generated GUID, stable for the life of this stack/instance
+- playerId: owner
+- itemDefId: reference to ItemDefinition
+- quantity: int >= 1. For unique items always 1.
+- instanceId: GUID or null. Required for unique equipment, must be null/equal-ignored for stackable. No two entries may share instanceId.
+- equippedSlot: EquipSlot or null. Null means in bag. Non-null means equipped and that slot is occupied by this entry.
+- serverCreatedAt / updatedAt: for audit, not for client logic
+
+PlayerInventory:
+- playerId: primary key, one per character/player for v1
+- version: int, optimistic-lock / revision counter, increments on every successful mutation
+- entries: collection, max count = CAPACITY_LIMIT
+
+Important separation: entryId identifies the slot/stack, instanceId identifies a unique physical item. Do not conflate them. Future UI needs instanceId to distinguish two identical swords.
+
+4. INVARIANTS - SERVER MUST ENFORCE ALWAYS
+
+1. Entries count <= CAPACITY_LIMIT at all times.
+2. If stackable: 1 <= quantity <= maxStackSize for that def.
+3. If not stackable: quantity == 1 and instanceId != null and unique in inventory.
+4. If equippedSlot != null: that slot is in def.allowedEquipSlots, and no other entry has the same equippedSlot.
+5. No entry references an unknown itemDefId.
+6. No negative quantity, zero quantity entries are deleted, not stored.
+7. Player can only mutate entries they own.
+8. Version only increments on committed success. Failed commands change nothing.
+
+5. OPERATIONS - CLIENT INTENT ONLY
+
+All commands include: playerId from authenticated session (not client-supplied trust), requestId/idempotencyKey UUID, expectedVersion optional for optimistic concurrency.
+
+A. ADD_ITEMS - loot, pickup, reward, purchase fulfillment
+Input: list of { itemDefId, quantityToAdd } for stackable, or { itemDefId } for unique (quantity implied 1)
+Server logic:
+- Load definitions. Reject unknown defs.
+- For stackable: first fill existing non-equipped stacks of same def to max, then create new stacks. Creating a new stack consumes 1 capacity slot.
+- For unique: each creates a new entry with new instanceId, consumes 1 slot each.
+- Pre-calculate slots needed before mutating. If insufficient capacity: reject atomically by default. Alternative partial-add must be an explicit product decision returned as added/remainder for loot systems; never silently truncate.
+- Atomic: all or nothing within request.
+Output: new version, affected entries, remainder if partial mode enabled.
+
+Example: capacity 20, 19 used, maxStack wood 99, existing wood stack 90 qty. Add 150 wood: 9 fills existing, 99 fills new stack = slot 20, remaining 42 has nowhere to go -> reject or report remainder per policy above.
+
+B. REMOVE_ITEMS / CONSUME_ITEMS
+Input: either entryId + quantity, or itemDefId + quantity for stackable resources.
+Server logic:
+- Validate ownership, quantity > 0, sufficient quantity.
+- Decrease quantity. If reaches 0, delete entry. If equipped entry reaches 0, clear equip slot automatically (should normally be prevented for equipment).
+- For unique items, quantity must be 1 and removal deletes whole instance.
+- Atomic across multiple items if crafting/consumption is bundled. Caller should send one atomic command, not N separate calls.
+
+C. EQUIP_ITEM
+Input: entryId, targetEquipSlot
+Server logic:
+- Validate entry owned, not already equipped in another slot, target slot in def.allowedEquipSlots.
+- If target slot occupied: atomic swap - old item becomes unequipped (equippedSlot=null), new item becomes equipped. No capacity change.
+- If item def allows multiple slots (e.g. ring), slot chosen by player is authoritative choice within allowed list.
+- Increment version once for whole swap.
+Note: two-handed occupying MAIN_HAND + OFF_HAND is deferred; flag in def now, enforce later if added.
+
+D. UNEQUIP_ITEM
+Input: entryId or equipSlot
+Server logic: set equippedSlot=null. No capacity check under Assumption C. If later equipped items are stored separately, this is where capacity check belongs.
+
+E. MOVE / REORDER - deferred
+No positional slot index in v1 model. Order is derived by server (e.g. by def, createdAt). UI can sort locally for display. Add explicit position only if gameplay requires fixed grid. Avoid grid in v1 to reduce complexity.
+
+F. SPLIT_STACK / MERGE_STACKS - deferred unless gameplay needs it
+If needed later: split creates new entry, consumes capacity, server-validated. Merge respects maxStackSize and capacity.
+
+6. SERVER VALIDATION PIPELINE FOR EVERY MUTATION
+
+1. Authenticate session, derive playerId server-side.
+2. Check idempotencyKey: if already processed, return stored result, do not re-apply. Prevents retry duping.
+3. Load PlayerInventory in a transaction with row lock or optimistic version check.
+4. Validate expectedVersion if supplied. Mismatch = conflict error, client resyncs.
+5. Load ItemDefinitions from server catalog. Ignore any stats/quantity/maxStack sent by client beyond requested amount.
+6. Validate all rules and invariants above BEFORE mutating.
+7. Apply mutation in memory / DB transaction.
+8. Re-check invariants and capacity.
+9. Increment version, persist, write audit log entry.
+10. Publish InventoryChanged event / return delta + new version. Log failures with reason, without mutating.
+
+Never trust client for: price, damage, max stack, allowed slot, instanceId generation, ownership, capacity.
+
+7. CONCURRENCY AND ANTI-DUPE
+
+- Single-writer per player: lock inventory row during mutation, or use version compare-and-swap and retry/conflict.
+- Idempotency key unique per player + command type, retained at least 24h.
+- InstanceIds generated server-side with UUID, unique constraint in DB.
+- Audit log table: playerId, requestId, command type, entryIds affected, before/after quantity, version, timestamp, result/error. Essential for dup investigations.
+- No client-side inventory as truth. Future UI state is cache only, reconciled by version.
+
+8. PERSISTENCE SCHEMA - ILLUSTRATIVE
+
+player_inventories:
+  player_id PK
+  version INT NOT NULL
+  capacity_limit INT NOT NULL DEFAULT 20
+
+inventory_entries:
+  entry_id PK
+  player_id FK -> player_inventories
+  item_def_id TEXT NOT NULL
+  instance_id UUID NULL UNIQUE
+  quantity INT NOT NULL CHECK quantity >= 1
+  equipped_slot TEXT NULL
+  created_at TIMESTAMP, updated_at TIMESTAMP
+  UNIQUE(player_id, equipped_slot) where equipped_slot IS NOT NULL - partial unique index prevents double equip race
+
+audit_log:
+  id PK, player_id, request_id, command, payload_summary, result, version_after, created_at
+
+ItemDefinitions can live in code config / DB seed table read-only at runtime. Server only.
+
+9. API CONTRACT FOR FUTURE UI TEAM
+
+Queries:
+- GET_INVENTORY(playerId) -> full snapshot: version, capacityLimit, entries[], equippedBySlot derived map
+Called on login, on reconnect, on version conflict. UI must not edit this locally as truth.
+
+Commands: ADD, REMOVE/CONSUME, EQUIP, UNEQUIP as above.
+Response on success: { success:true, newVersion, changedEntries[], deletedEntryIds[], equippedBySlot }
+Response on failure: { success:false, errorCode, messageKey, newVersion/currentVersion }
+UI displays messageKey, server never returns raw stack traces.
+
+Suggested error codes:
+- NOT_OWNER
+- INVENTORY_FULL
+- INSUFFICIENT_QUANTITY
+- UNKNOWN_ITEM
+- ITEM_NOT_EQUIPPABLE
+- INVALID_EQUIP_SLOT
+- SLOT_OCCUPIED_CONFLICT_RESOLVED_BY_SWAP (not error if swap allowed)
+- VERSION_CONFLICT
+- DUPLICATE_REQUEST
+- INVALID_QUANTITY
+- ENTRY_NOT_FOUND
+
+Events for other server systems:
+- InventoryChanged { playerId, version, added[], removed[], equipped[], unequipped[] }
+- ItemConsumed, ItemAcquired for quests/analytics, emitted after commit only.
+
+10. MODULE BOUNDARIES
+
+- ItemCatalog: read-only definitions, validation of def data at startup.
+- InventoryService: add/remove/consume, capacity and stacking logic. No equip logic.
+- EquipmentService: equip/unequip/swap, slot validation. Uses InventoryService/repository in same transaction.
+- InventoryRepository: persistence and locking only, no game rules.
+- Future UI team consumes snapshot + command results only; no direct DB access, no rule duplication except cosmetic sorting/filtering.
+
+11. TEST CASES THAT MUST PASS BEFORE SHIP
+
+- Stack fills existing before new slot; overflow creates minimal new stacks.
+- Add beyond capacity rejected atomically, version unchanged, no partial stack created.
+- Add unique items never stack, each gets distinct instanceId.
+- Consume exact stack quantity deletes entry and frees slot.
+- Consume more than owned fails, no quantity change.
+- Equip to valid slot succeeds; second item to same slot swaps atomically; only one equipped per slot at all times.
+- Equip item to slot not in allowedEquipSlots fails.
+- Unequip equipped item clears slot, capacity unchanged under current assumption.
+- Duplicate requestId retry returns same result, no dupe.
+- Concurrent equip/add from two sessions: one wins, other gets VERSION_CONFLICT, invariants hold.
+- Cross-player entryId manipulation rejected.
+- Zero/negative quantity, unknown def, forged instanceId all rejected.
+
+12. DECISIONS NEEDED FROM PRODUCT BEFORE IMPLEMENTATION
+
+1. Exact capacity number and is it slots or weight?
+2. Equipped items count toward capacity, yes/no?
+3. Add when full: reject all, or partial add with remainder returned to loot source?
+4. Equip when slot occupied: auto-swap, or reject and require manual unequip first?
+5. Final equip slot list for v1 and any two-handed items?
+6. Can stackable consumables be equipped/used from slot, does use go through REMOVE/CONSUME command?
+7. Are items droppable/destroyable by player in v1, or only consumed by systems?
+8. One inventory per account or per character?
+
+Recommendation for v1: slot capacity, equipped counts toward capacity, add rejects atomically when full, equip auto-swaps atomically, no grid/split/merge/drop. This is the smallest server-authoritative core that supports loot, resources, unique gear, and a future UI without inventory rule duplication on the client.

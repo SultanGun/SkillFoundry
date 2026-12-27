@@ -1,0 +1,3 @@
+Building your server-authoritative inventory — stackable items, unique equipment, capacity limits, and equip slots (no UI).
+
+First inspecting the workspace to see what's here.

@@ -1,0 +1,151 @@
+# Server-Authoritative Inventory — Greenfield Spec v1
+
+No existing implementation is assumed. UI is out of scope; this defines the server model and contract that a future UI will consume.
+
+## 1. Core Principles
+
+* **Server owns all state:** item templates, quantities, instances, capacity, equipment.
+* **Client sends intent only:** e.g. “equip this instance”, “consume 3 wood.” It never supplies stats, prices, ownership, or final quantities.
+* **Player identity comes from the authenticated session**, never from the request payload.
+* **Every mutation is atomic, validated, versioned, and idempotent.**
+* **Templates are server-side static data.** Clients may cache display data, but the server is the source of truth.
+
+## 2. Item Templates
+
+Defined by the server/game data, versioned independently of players:
+
+```text
+ItemTemplate {
+  templateId: string          // e.g. "wood", "iron_sword", "healing_potion"
+  kind: STACKABLE | UNIQUE
+  maxStack: int               // required if STACKABLE, e.g. 99; 1/ignored if UNIQUE
+  equipSlot: EquipSlot?       // e.g. MAIN_HAND; null = not equippable
+  // display name, icon, weight, etc. are presentational only
+}
+```
+
+Classification is per template, not per name: potions/wood are stackable resources, swords/armour are unique equipment.
+
+## 3. Player Inventory State
+
+```text
+Inventory {
+  playerId
+  revision: int               // monotonically increasing, +1 per successful mutation batch
+  bagCapacity: int            // slots, from server-side player/progression data
+  stacks:   map<templateId, quantity>          // stackable resources
+  uniques:  map<instanceId, UniqueInstance>     // uniques currently in bag
+  equipment: map<EquipSlot, instanceId>        // equipped uniques, at most 1 per slot
+}
+
+UniqueInstance {
+  instanceId: string          // server-generated UUID, globally unique
+  templateId: string
+  ownerId: playerId
+  rolledStats/durability?     // rolled server-side at creation only
+  createdAt: server timestamp
+}
+```
+
+A unique instance is in exactly one place: bag **xor** equipped slot. Stacks hold no per-copy data.
+
+### Capacity
+
+Default: **slot-based**. Occupied slots = `number of stacks + number of uniques in bag`. Equipped items do not consume bag slots. (Weight-based capacity can be added later by changing only the capacity calculation.)
+
+If capacity is later reduced below current holdings, nothing is deleted: the player is simply over capacity and can remove/unequip items until under it.
+
+## 4. Operations
+
+All requests carry a client-generated `requestId` (UUID) for idempotency/safe retries.
+
+| Operation | Intent | Server validation |
+|---|---|---|
+| `AddStackable(templateId, qty)` | Grant resources | Template exists & is stackable, `qty > 0`; fills existing stack first, then new slots up to `maxStack` each |
+| `AddUnique(templateId)` | Grant one equipment piece | Template exists & is unique; creates a new server instance |
+| `RemoveStackable(templateId, qty)` / `Consume` | Spend/craft/use | Sufficient quantity owned; never goes negative |
+| `RemoveUnique(instanceId)` / Drop, sell, destroy | Remove unique | Owned, in bag (unequip first if equipped, unless explicitly allowed) |
+| `Equip(instanceId, slot?)` | Equip from bag | Owned, in bag, template equippable to that slot, slot empty — or target slot is specified and a swap is intended |
+| `Unequip(slot)` | Return to bag | Slot occupied; bag has capacity |
+| `BulkGrant` (loot, quest, purchase) | Several adds as one batch | All-or-nothing: validate total capacity/quantities before applying any |
+
+No arbitrary client-driven move/split-stack in v1: stacks are aggregated, so splitting is meaningless. Add slot ordering later only if gameplay needs it.
+
+### Add algorithm (stackable)
+
+```text
+toAdd = qty
+fill existing partial stack up to maxStack
+while toAdd > 0 and bag has a free slot:
+    take = min(toAdd, maxStack); create/extend stack; toAdd -= take
+return { added: qty - toAdd, remainder: toAdd }
+```
+
+**Partial-add policy (default):** return the unadded remainder to the caller. Loot stays on the ground / purchase is rejected by the *caller* logic based on this result. Use `CanAdd(...)` preview + `BulkGrant` when all-or-nothing is required (e.g. shop/quest rewards).
+
+### Equip/unequip
+
+* Equip to an occupied slot performs an **atomic swap**: equipped item returns to bag, new item equips, in one transaction. Net bag count unchanged.
+* Unequip requires a free bag slot; if full, reject and item stays equipped.
+
+## 5. Concurrency, Idempotency, Atomicity
+
+* Process mutations for one player **serially**: lock the player’s inventory row, or use optimistic concurrency (`WHERE revision = expected`) with retry.
+* Wrap each operation/batch in **one DB transaction**. On any validation failure, nothing changes and `revision` does not advance.
+* Store recent `requestId`s with their result per player. A retry with a seen `requestId` returns the original result without re-applying — prevents duplicate loot/dupe exploits from double-clicks or network retries.
+* Other systems (loot pickup, crafting, shop) must mutate world/npc state and inventory in the same transaction, or use the returned remainder, so items are never both granted and left on the ground.
+
+## 6. Replication Contract (for the future UI team)
+
+* **On login / resync:** full snapshot.
+* **After each mutation:** the result, plus a delta event `{ revision, changes }`.
+
+```json
+{
+  "revision": 42,
+  "bagCapacity": 20,
+  "stacks": [{ "templateId": "wood", "quantity": 17 }],
+  "uniques": [{ "instanceId": "9f3…", "templateId": "iron_sword" }],
+  "equipment": { "MAIN_HAND": "9f3…", "HEAD": null }
+}
+```
+
+The UI renders this state and sends intents; it never computes capacity, stacking, or equip validity. If a client’s revision lags or mismatches, it requests a fresh snapshot — the server state always wins.
+
+## 7. Minimal Persistence
+
+```text
+player_inventory(player_id PK, bag_capacity, revision)
+item_instance(instance_id PK, owner_id, template_id, location, equip_slot?, stats_json, created_at)
+-- stacks can be a row per (player_id, template_id), or JSON on player_inventory for a small game
+processed_request(player_id, request_id, result_json, processed_at)
+-- optional: inventory_audit_log for grants/removals (dupe investigation)
+```
+
+Enforce invariants with constraints where practical: unique `instance_id`, quantity `>= 0`, one equipped instance per `(owner, slot)`.
+
+## 8. Error Taxonomy
+
+Return a machine-readable code; UI maps it to a message:
+
+`INVENTORY_FULL`, `INSUFFICIENT_QUANTITY`, `ITEM_NOT_FOUND`, `ITEM_NOT_OWNED`, `NOT_EQUIPPABLE`, `SLOT_INCOMPATIBLE`, `INVALID_QUANTITY`, `UNKNOWN_TEMPLATE`
+
+Do not leak other players’ data in errors.
+
+## 9. Invariants & Required Tests
+
+1. Stack quantity is always `1..maxStack`; templates known to the server only.
+2. Occupied bag slots never exceed capacity via a successful add.
+3. Every unique instance has exactly one location and owner; equipping never duplicates it.
+4. Equipped item’s template matches the slot’s allowed type.
+5. Replaying the same `requestId` never grants twice; concurrent adds for one player never exceed capacity or lose quantity (race test).
+6. Failed operations (full bag, wrong slot, insufficient quantity) leave state and revision unchanged.
+7. Bulk grant is all-or-nothing.
+
+## 10. Defaults Adopted / Open Decisions
+
+Adopted for v1: slot-based capacity, equipped items exempt from bag capacity, partial adds with remainder, atomic swap-on-equip, no split/move ordering.
+
+Confirm before implementation: final `EquipSlot` list, per-template `maxStack` values, starting/upgraded `bagCapacity` source, and whether two-handed items (occupying two slots) are needed — deferred in v1.
+
+This model is stack-agnostic: it maps directly onto a relational DB or a single-document-per-player store for a small game, with the server as the sole authority over every rule above.

@@ -1,0 +1,288 @@
+Greenfield design proposal. No existing implementation, codebase, language, or UI is assumed.
+
+## 1. Scope and assumptions
+
+Build a server-authoritative inventory service for a small adventure game.
+
+In scope:
+- Stackable resources, e.g. wood, arrows, potions
+- Unique equipment items, each with its own instance
+- Fixed inventory capacity
+- Fixed equipment slots
+- Server-validated add, remove, consume, equip, and unequip operations
+- A stable API contract for a future UI team
+
+Out of scope:
+- UI rendering or drag-and-drop
+- Shop pricing, loot tables, quests, combat effects, and character-stat calculation
+- Client-side prediction of final inventory state
+
+Recommended tunable defaults, subject to game-design confirmation:
+- Capacity: 24 inventory slots
+- Stack kinds and maximum stack sizes defined server-side per item definition
+- Equipped items do not count toward inventory capacity
+- Rejected overflow is returned to the caller, never silently destroyed
+
+## 2. Core principle: clients send intent, never state
+
+The client must never supply:
+- The resulting inventory
+- Absolute item quantities after an operation
+- Item stats, rarity, durability, or modifiers
+- Ownership
+- Stack sizes or maximum quantities
+- The authoritative player ID
+
+The client may request an intent such as:
+- Equip instance `X`
+- Unequip slot `weapon`
+- Use/consume 2 units of definition `health_potion`
+- Pick up a server-issued world loot token
+
+The player ID comes from the authenticated session, not the request payload.
+
+All mutations run on the server in one transaction, using a server-side item catalog.
+
+## 3. Data model
+
+### Catalog item definition, server configuration only
+
+```text
+ItemDefinition {
+  defId: string
+  kind: "stackable" | "unique"
+  maxStack: integer          // required for stackable; 1 for unique
+  equipSlot: EquipSlot?      // required for equippable unique items
+  bound: boolean
+  tradable: boolean
+  maxDurability: integer?    // optional
+}
+```
+
+The catalog is trusted server data. Client copies, if any, are display-only.
+
+### Inventory entry
+
+```text
+InventoryEntry {
+  entryId: string            // server-generated
+  kind: "stackable" | "unique"
+  defId: string
+  quantity: integer          // > 1 only for stackable
+  instanceId: string?        // required for unique, unique across game
+  durability: integer?       // unique only, if used
+  bound: boolean
+}
+```
+
+Stacks are grouped by definition plus any identity-affecting attributes defined by the game, for example bound status or quality. Different qualities must not merge unless explicitly allowed.
+
+### Player inventory document
+
+```text
+PlayerInventory {
+  playerId: string
+  revision: integer          // incremented on every successful mutation
+  capacity: integer
+  entries: InventoryEntry[]  // unordered logically; order is display-stable
+  equipment: {
+    head: instanceId?,
+    torso: instanceId?,
+    weapon: instanceId?,
+    shield: instanceId?,
+    accessory: instanceId?
+  }
+}
+```
+
+Equip-slot names are configuration. The service should treat compatibility generically: an item definition declares the slot it can occupy.
+
+## 4. Operations
+
+All operations are internal server calls or authenticated client intents. Each operation:
+1. Loads the player inventory inside a transaction.
+2. Validates ownership, definition, quantity, capacity, and slot compatibility.
+3. Applies all changes atomically.
+4. Increments `revision`.
+5. Records an idempotency key and audit reason in the same transaction.
+6. Returns the authoritative revision and a delta, or a structured rejection.
+
+### Add stackable resource
+
+Server-only inputs: `defId`, `quantity > 0`, grouping attributes, reason/audit ID.
+
+Algorithm:
+1. Fill existing matching stacks up to `maxStack`.
+2. Create new stacks while inventory slots remain.
+3. Return any unplaced remainder to the caller, for example so world loot remains in the world.
+
+Never accept a client-generated stack total.
+
+### Add unique equipment
+
+Server-only inputs: `defId`, generation parameters such as loot/quality source, audit ID.
+
+Algorithm:
+1. Reject or return remainder if inventory is full.
+2. Generate `instanceId` and any rolled stats/durability on the server.
+3. Add exactly one entry with `quantity = 1`.
+
+The client can never submit stats for a newly created unique item.
+
+### Consume or remove stackable quantity
+
+Inputs: `defId` or `entryId`, quantity, reason.
+
+Validation and effect:
+- Total available quantity must be sufficient.
+- Deduct across matching stacks in a deterministic order.
+- Delete stacks reaching zero.
+- Quantity must be a positive integer.
+
+If consumption applies a gameplay effect, the effect service confirms success before or atomically with the deduction, so a failed effect does not consume the item and a successful effect is not duplicated on retry.
+
+### Equip
+
+Inputs: `instanceId`, optionally requested slot.
+
+Validation:
+- Instance exists in this player's unequipped inventory.
+- Definition is equippable.
+- Requested slot, if supplied, matches the definition's slot.
+- Item is not already equipped.
+
+Atomic swap behavior:
+- Remove the new item from inventory entries.
+- Place it in its equipment slot.
+- If that slot was occupied, return the old item to inventory in the same transaction.
+- Because the newly equipped item frees its inventory slot, the returning item fits under slot-count capacity.
+
+Stat recalculation is delegated to the character service; inventory only reports the equipment change.
+
+### Unequip
+
+Inputs: equip slot.
+
+Validation:
+- Slot is occupied.
+- Inventory has a free slot.
+
+Effect:
+- Move the instance back to inventory entries.
+- Clear the equipment slot.
+- Increment revision.
+
+### Optional later operations
+
+Split stack, merge stacks, reorder entries, drop to world, and destroy can be added later as explicit server operations. They should not be required for the first version unless gameplay needs them.
+
+## 5. Invariants
+
+These must always hold after every operation:
+
+1. `entries.length <= capacity`.
+2. Every stackable quantity is between 1 and its definition `maxStack`.
+3. Every unique entry has quantity 1 and a globally unique `instanceId`.
+4. No instance is both equipped and present in inventory entries.
+5. No instance occupies two equipment slots.
+6. Every equipped item's definition permits that slot.
+7. No negative, zero, fractional, or overflowing quantities.
+8. A player can only access entries and instances belonging to that player.
+9. Failed validation leaves inventory and revision unchanged.
+10. Successful mutations increment revision exactly once.
+
+## 6. API contract for the future UI team
+
+The UI team consumes a read model and sends intents. It does not calculate stacking, capacity, or equip compatibility as authoritative rules.
+
+### Snapshot on login or resync
+
+```text
+InventorySnapshot {
+  playerId
+  revision
+  capacity
+  entries[]
+  equipment{}
+  catalogDisplayData[]   // names/icons/descriptions for display only
+}
+```
+
+### Mutation response
+
+```text
+InventoryDelta {
+  revision
+  upsertEntries[]
+  removedEntryIds[]
+  equipmentChanges[]     // slot, oldInstanceId?, newInstanceId?
+  remainder?             // for add/pickup operations
+}
+```
+
+### Rejection
+
+```text
+InventoryRejection {
+  code:
+    INVENTORY_FULL |
+    NOT_OWNED |
+    NOT_EQUIPPABLE |
+    SLOT_INCOMPATIBLE |
+    INSUFFICIENT_QUANTITY |
+    INVALID_QUANTITY |
+    ALREADY_EQUIPPED |
+    NOT_EQUIPPED |
+    VERSION_CONFLICT |
+    DUPLICATE_OPERATION
+  revision               // current authoritative revision
+}
+```
+
+Use codes, not display sentences, so the future UI can localize messages.
+
+Concurrency and retry rules:
+- Every mutating request carries a client-generated `operationId`.
+- The server stores the result of processed operation IDs with the inventory change. A retry returns the original result without applying the operation twice.
+- Deltas carry monotonic revisions. If the future client detects a gap, it requests a full snapshot instead of guessing.
+- Requests may include the client's last known revision for diagnostics, but ownership and validity are rechecked against current server state inside the transaction.
+
+## 7. Persistence and audit requirements
+
+- Inventory, equipment, revision increment, idempotency record, and audit entry must commit together.
+- Use a database transaction and either row locking or optimistic revision checking to prevent concurrent add/equip races from creating duplicates.
+- Audit every add, removal, consumption, equip, and unequip with: player, def/instance, quantity, operation ID, source reason, server time, and resulting revision.
+- Never log authentication tokens in inventory audit records.
+
+## 8. Required edge-case tests
+
+Minimum test matrix:
+- Add stackable to empty inventory
+- Add stackable that fills existing stacks and creates new stacks
+- Add stackable with partial overflow; remainder is returned and placed quantity is exact
+- Add stackable to a completely full inventory
+- Add unique item to full inventory
+- Consume across multiple stacks
+- Consume more than owned; no change
+- Zero, negative, and fractional quantities rejected
+- Equip with empty slot
+- Equip with occupied compatible slot; old item returns atomically
+- Equip item owned by another player, already equipped item, and non-equippable item
+- Unequip into full inventory; rejected with no change
+- Same `operationId` submitted twice; effect applied once
+- Concurrent consume/equip operations; no negative quantities or duplicated instances
+- Snapshot and delta revisions remain monotonic
+- Crafted client fields such as fake stats, fake quantity, or another player's ID are ignored or rejected
+
+## 9. Decisions needed before implementation
+
+Confirm these product choices and the implementation stack:
+1. Capacity model: slot count, weight, or both?
+2. Final equip-slot list, including whether there are two accessory slots.
+3. Whether stack splitting/merging is needed in version one.
+4. Whether bound and unbound versions of the same resource can coexist as separate stacks.
+5. Whether partial pickup is allowed for world loot, and who owns the remainder.
+6. Whether durability exists now or is deferred.
+7. Persistence technology and server framework.
+
+Once those choices are confirmed, implementation can proceed as three server modules: catalog, transactional inventory repository, and inventory service, with the contract above exposed to the future UI team.

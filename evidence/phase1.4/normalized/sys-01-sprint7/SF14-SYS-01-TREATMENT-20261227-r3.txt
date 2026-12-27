@@ -1,0 +1,148 @@
+No implementation yet — I'll check the workspace for specs, then design the server-authoritative inventory.
+INVOCATION CHECK
+
+This design was guided by the roblox-game-systems skill, specifically Core Rules, Workflow, System Checks for Inventory, and the Mandatory Verification Gate. The reference file used was skill/references/system-design-checklist.md, specifically Inspect and Specify, State-Machine Checks, Rewards and Purchases, and Test Matrix.
+
+REQUIREMENT CHECK
+
+The requested context is retained without dropping, merging, or renaming any constraint:
+
+- Server-authoritative inventory for a small adventure game.
+- Stackable resources.
+- Unique equipment.
+- Capacity limit.
+- Equip slots.
+- UI is a separate team's future work and is out of scope here.
+- No implementation exists yet, so this response is a design specification only and does not claim that code, Studio scenes, remotes, DataStores, or tests already exist.
+
+EVIDENCE KEY
+
+VERIFIED means directly observed in the workspace provided for this task.
+STATICALLY REVIEWED means reviewed against the skill and checklist text.
+NOT VERIFIED means runtime, Studio, DataStore, multiplayer, device, or profiler behavior that has not been directly evidenced.
+ASSUMPTION means a proposed decision that requires confirmation by the Gameplay Designer, Architect, or other accountable owner before implementation.
+
+WORKSPACE STATUS
+
+VERIFIED: The workspace root listing showed only .opencode/ and skill/, which is consistent with the stated condition that no inventory implementation exists yet.
+
+STATUS OF THE DESIGN BELOW
+
+STATICALLY REVIEWED: The rules below follow the skill requirement to model the system as states, commands, validation, transitions, and emitted results, with gameplay rules kept independent from remote, UI, and persistence adapters.
+
+ASSUMPTIONS REQUIRING CONFIRMATION BEFORE IMPLEMENTATION
+
+1. ASSUMPTION: Equippable items in version 1 are unique equipment only, and stackable resources are not equippable.
+2. ASSUMPTION: The numeric capacity limit, per-item maximum stack sizes, and the definitive equip slot list are designer-owned configuration values and are not invented here.
+3. ASSUMPTION: A grant that cannot fully fit is rejected as a whole rather than partially granted, so loot, quest, and shop callers receive one unambiguous result.
+4. ASSUMPTION: Equipped unique items do not consume unequipped inventory capacity, and capacity counts unequipped stacks plus unequipped unique instances.
+5. ASSUMPTION: Player-to-player transfer, manual split, manual merge, reordering, and discard are prohibited in version 1 until separate reviewed designs exist.
+6. ASSUMPTION: Each successful mutation is persisted for the single owning player before success is acknowledged, subject to performance and cost review.
+7. ASSUMPTION: Retention limits for processed request IDs and grant IDs are set by the Architect and server operator before production use.
+
+ENTITIES AND SERVER-OWNED DEFINITIONS
+
+ItemDefinition is a server-owned, versioned catalog entry with a stable ItemId, a kind that is either StackableResource or UniqueEquipment, a maximum stack size for stackable resources, an equippable flag, an allowed equip slot for equipment, and a content or schema version. The server catalog is authoritative, and a client-supplied item definition, price, quantity, target, reward, or equip result must never be trusted.
+
+InventoryEntry represents unequipped possession. A stackable entry has an ItemId and an integer Quantity from 1 to MaxStack. A unique entry has a server-generated InstanceId, an ItemId, and an implicit quantity of 1, and the same InstanceId may exist only once across unequipped entries and equipped slots.
+
+EquipSlotState maps each server-configured equip slot to at most one equipped InstanceId. Equip slots are configuration-driven, so adding, removing, or renaming a slot requires a reviewed configuration and schema migration decision rather than a client-side change.
+
+PlayerInventoryState is the single-player authoritative state with a schema version, a monotonic Revision, the configured CapacityLimit, unequipped entries, equipped slots, and a bounded processed-ID ledger for request and grant idempotency. State loading failure, schema corruption, or an unknown newer schema version must block mutations and must not be replaced silently with an empty inventory.
+
+CAPACITY, STACK, UNIQUE, AND EQUIP RULES
+
+Capacity is enforced on unequipped entries, where each stackable stack counts as one entry and each unique item counts as one entry. A stackable grant first fills existing stacks for that ItemId in stable server-determined order up to MaxStack, then creates new stacks only if free capacity remains. The number of new stacks required is calculated before mutation, and the whole grant is rejected if that number exceeds free capacity.
+
+Unique equipment never stacks, even when two instances share the same ItemId. Each granted unit receives a distinct server-generated InstanceId, and uniqueness is invariant across inventory, equipped slots, retries, reconnects, and persistence reloads.
+
+An equip transition is valid only when the InstanceId is owned by the acting player, is currently unequipped, has an equippable definition, and is allowed in the destination slot by the server catalog. If the destination slot is occupied, equip performs an atomic swap in the same validated transition by moving that InstanceId into the slot and returning the previous occupant to unequipped inventory. An unequip transition is valid only when the slot is occupied and at least one unequipped capacity slot is free, because the previously equipped item will again count toward capacity.
+
+INVARIANTS
+
+1. Quantities are finite integers, never negative, never zero for a retained stack, and never above the server-defined maximum stack.
+2. Total owned quantity of a stackable resource changes only through a validated grant or consumption transition.
+3. Every unique InstanceId exists at most once in the combined unequipped and equipped state.
+4. Unequipped entry count never exceeds the configured capacity limit after a successful transition.
+5. Each equip slot contains at most one item, and any equipped item must be allowed in that slot by its server definition.
+6. A failed validation, stale revision, duplicated request, or persistence failure produces no partially applied inventory change.
+7. Every successful mutation increments Revision exactly once, records its idempotency identity, persists the resulting state, emits one committed result, and writes one audit record.
+8. A repeated requestId or grantId resolves to the original result and never grants, consumes, equips, or removes items a second time.
+
+STATE MODEL
+
+A stackable resource is absent, present as one or more stacks, increased by grant, decreased by consumption, and absent again when its total quantity reaches zero. A unique item is absent, unequipped, or equipped while unequipped. A unique item moves from unequipped to equipped through Equip, from equipped to unequipped through Unequip, and from equipped back to unequipped as the displaced occupant during a valid swap.
+
+COMMANDS AND TRANSITIONS
+
+GrantItems is a server-internal command, not a direct client command. Its actor is a server reward, loot, shop, or quest caller, and its inputs are a server-generated GrantId, ItemId, positive integer quantity, and source reason. Preconditions are that the definition exists, the quantity is valid, the GrantId has not been processed, and the calculated merge and new-entry requirement fits capacity. The transition fills existing stacks or creates distinct unique instances, records the GrantId, increments Revision, persists, and emits the granted result. Error codes are InvalidItem, InvalidQuantity, InsufficientCapacity, and DuplicateGrant, with DuplicateGrant returning the original outcome without a second grant.
+
+ConsumeResource is server-validated and removes a positive integer quantity of a stackable resource. Preconditions are that the definition exists, the quantity is valid, the request has not been processed, and total owned quantity is at least the requested quantity. The transition deducts in stable order, deletes stacks that reach zero, records the request identity, increments Revision, persists, and emits the consumed result. Error codes are InvalidItem, InvalidQuantity, InsufficientResource, and DuplicateRequest.
+
+RemoveUniqueInstance is server-internal for controlled cleanup or forced removal workflows. Preconditions are that the InstanceId exists, belongs to the player, is unequipped, and has not already been processed under the supplied operation identity. The transition removes only that instance, increments Revision, persists, and emits the removal result. Equipped instances are not removed directly in version 1 because an equipped-state removal would require a separately reviewed forced-unequip transition.
+
+EquipItem is a player command admitted through a future server remote adapter. Its inputs are a server-derived player identity from the connection, a client requestId, an InstanceId, and an optional expected Revision for stale-state detection. Preconditions are ownership, unequipped state, equippable definition, allowed slot, any server-defined prerequisites, current Revision when supplied, and absence of a conflicting in-progress mutation. The transition atomically performs the equip or swap, records the requestId, increments Revision, persists, and emits the new equipped and unequipped projection. Error codes are InvalidInstance, NotOwned, AlreadyEquipped, NotEquippable, WrongSlot, PrerequisiteFailed, StaleRevision, and DuplicateRequest.
+
+UnequipItem is a player command admitted through the same future server remote adapter. Its inputs are a server-derived player identity, a client requestId, a slot or InstanceId, and an optional expected Revision. Preconditions are that the item is equipped and that unequipped capacity is available for its return. The transition moves the item to unequipped inventory, records the requestId, increments Revision, persists, and emits the updated projection. Error codes are InvalidSlot, NotEquipped, InsufficientCapacity, StaleRevision, and DuplicateRequest.
+
+Manual split, manual merge, inventory reordering, discard, drop, gift, and player-to-player transfer have no transition in version 1 under the stated assumptions. Their absence is deliberate because each would require separate ownership, duplication, loss, and recovery rules.
+
+SERIALIZATION, IDEMPOTENCY, AND ABUSE RESISTANCE
+
+All mutations for one player are serialized by the server inventory service so that simultaneous grant, consume, equip, and unequip commands cannot race over the same capacity, quantity, or InstanceId. Every mutating command carries a GrantId or requestId, and the processed-ID ledger is part of the authoritative player state so a retry after disconnect or an ambiguous persistence result reuses the recorded outcome rather than applying value twice.
+
+The future remote adapter must derive the acting player from the authenticated server connection and must never accept a client-supplied UserId as authority. It must reject non-integer, negative, NaN, infinite, excessively large, malformed, or wrongly typed quantities and identifiers before calling the core rules. It must also apply server-side rate handling, which is part of the future adapter implementation and is NOT VERIFIED in this design-only response.
+
+Abuse cases explicitly considered are forged ItemIds, forged InstanceIds belonging to another player, equip attempts for stackable resources, wrong-slot equips, replayed grant and equip requests, stale Revision commands after consumption or equip, rapid command spam, capacity races, duplicate reward delivery, and attempts to claim a client-calculated reward or price. None of these cases may mutate authoritative state.
+
+PERSISTENCE, ROLLBACK, AND RECOVERY
+
+ASSumPTION with STATICALLY REVIEWED structure: The core transition is applied to a candidate copy of the loaded state rather than destructively mutating live state. The persistence adapter then stores that candidate for the owning player's single inventory record with server-side conditional checks on Revision and processed IDs, using the checklist guidance that a single-key update is not a multi-key transaction and that Roblox does not provide native atomic transactions across multiple DataStore keys.
+
+Live authoritative state is replaced only after persistence confirms the candidate. If validation fails, persistence fails, the stored Revision conflicts, or the result is ambiguous, the candidate is discarded, the stored state is reloaded before any retry, and the client receives either the original committed result or a retryable error without a partial grant, consumption, equip, swap, or removal. The server inventory service is the recovery owner for a single-player inventory mutation, and unresolved corruption or schema-version conflicts must be escalated rather than repaired by silently resetting the player.
+
+On reconnect, the server sends the current owner-only snapshot with its Revision, capacity use, unequipped entries, and equipped slots. A stale future UI must discard or mark stale any view whose Revision is behind the server snapshot, and any later player command carrying an old expected Revision is rejected as stale without mutation.
+
+REPLICATED PROJECTION FOR THE FUTURE UI TEAM
+
+The server emits an owner-only inventory snapshot containing SchemaVersion, Revision, capacity used, capacity limit, unequipped entries, equipped slots, and server-supplied display data resolved from the authoritative catalog. After a committed mutation, the server emits a result containing the command identity, success or stable error code, new Revision, and affected entries or slots.
+
+The future UI team may render pending intent, but the UI must treat the server committed projection as truth and must reconcile stale or failed predictions from the server result. No UI screens, widgets, client prediction logic, or client-side inventory authority are designed or implemented in this response because UI is explicitly separate future work.
+
+AUDIT RECORDS
+
+Each attempted or committed mutation should produce a server audit record containing the server timestamp, player identity, actor or calling system, command name, GrantId or requestId, ItemId, InstanceId where relevant, quantity delta, capacity before and after, Revision before and after, result or error code, persistence outcome, and schema or content version. Audit storage and retention are NOT VERIFIED and require an operational decision by the server owner.
+
+ACCEPTANCE AND TEST MATRIX
+
+STATICALLY REVIEWED: The following acceptance checks are defined by this design and remain NOT VERIFIED until implemented and run.
+
+1. A stackable grant fills existing stacks to maximum before creating a new stack when capacity permits.
+2. A stackable grant requiring more new stacks than free capacity is rejected whole, with no quantity, Revision, capacity, audit-commit, or processed-grant change beyond the defined failure record.
+3. Two distinct grants of the same unique ItemId create two distinct InstanceIds, while repetition of the same GrantId creates no additional instance.
+4. Consumption of an exact owned quantity succeeds and consumption above owned quantity fails without mutation.
+5. A valid unique equip moves the instance from unequipped inventory to its allowed slot and increments Revision once.
+6. Equipping into an occupied slot conserves both instances, places the incoming instance in the slot, and returns the previous occupant to unequipped inventory.
+7. Equip attempts using another player's InstanceId, a stackable resource instance representation, a wrong slot, or a stale Revision fail without mutation.
+8. Unequip fails without mutation when unequipped inventory is at capacity and succeeds when a slot is free.
+9. Duplicate player requestIds and duplicate server GrantIds return the original result and do not duplicate or remove value.
+10. NaN, infinite, negative, fractional, zero, and excessively large quantities are rejected at the server boundary.
+11. Simulated persistence failure after candidate transition leaves the prior authoritative state intact and permits only an idempotent retry after reload.
+12. Reconnect after committed, failed, and duplicate commands returns one consistent snapshot whose Revision matches the persisted authoritative state.
+13. Multiplayer Studio tests with at least two players must later prove that neither player can equip, consume, grant to, or otherwise mutate the other player's inventory through a forged identifier.
+
+IMPLEMENTATION ORDER
+
+STATICALLY REVIEWED workflow: First, the Gameplay Designer and Architect confirm the numbered assumptions, capacity value, stack maxima, equip slot list, prerequisites, and schema migration policy. Second, implement the pure server rules module with the transition table and invariants in this specification. Third, implement the single-player persistence adapter and recovery behavior. Fourth, implement the remote adapter with input validation, identity derivation, serialization, idempotency, and rate handling. Fifth, hand the committed projection contract to the separate UI team. Sixth, run deterministic rule scenarios and then Studio multiplayer integration scenarios and record only directly evidenced results.
+
+FINAL VERIFICATION GATE
+
+Invocation check: The roblox-game-systems skill and references/system-design-checklist.md guided this answer, as stated at the top.
+
+Requirement check: Server authority, stackable resources, unique equipment, capacity, equip slots, future separate UI, and the absence of an existing implementation were all retained explicitly.
+
+Evidence check: Workspace presence was labeled VERIFIED, design conformance was labeled STATICALLY REVIEWED, runtime behavior was labeled NOT VERIFIED, and unresolved product or operational choices were labeled ASSUMPTION.
+
+Completeness check: Every specified constraint, state rule, command, invariant, persistence rule, projection rule, abuse case, and acceptance check in this design is stated in a complete sentence or complete list item, and no checklist item above is left as a dangling fragment.
+
+Boundary check: No Studio result, playtest result, profiler result, device result, DataStore result, or runtime measurement is claimed. Only the workspace listing and the provided skill files were directly inspected, and all runtime verification remains future work.

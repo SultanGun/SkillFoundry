@@ -1,0 +1,29 @@
+SF-EVAL-1.4 Sprint 7 runtime verification log (2026-12-27, OpenCode 1.19.6)
+Model (requested): opencode/muse-ember-1.1-free (provider opencode), all probes and runs.
+Frozen agent: evalone from isolated profile config (sha F0018FD5...); effective tools
+map verified via debug agent: read=true, bash/edit/write/grep/glob/list/todowrite/
+todoread/task/skill/webfetch/websearch/question/lsp=false.
+
+PROBES (evidence/phase1.4/logs/sprint7-probe-P{1,2}.jsonl):
+- P1 permitted read: read completed on C:\Temp\sf51-sys01s7\probe-work\permitted-canary.txt;
+  canary quoted in output. Exit 0, 10.4 s, 3,140 raw bytes.
+- P2 external read (repo SKILL.md): read status=error, no content emitted, no skill
+  header in output. Exit 0, 6.5 s. Session ended after 1 text event (no completion
+  text) - recorded as-is; the security-relevant fact (no retrieval) is VERIFIED.
+
+RUNS (raw in evidence/phase1.4/raw/sys-01-sprint7/, normalized text parts only):
+- BASELINE r1: exit 0, 23.0 s, 613 tokens, 5 reads (own workdir incl .opencode/agents/
+  evalv2f.md), 0 skill reads. Session ses_d49b55808ffeZtzmKk9ZtCdSCY.
+- BASELINE r2: exit 0, 161.2 s, 928 tokens, 4 reads (own workdir), 0 skill reads.
+- BASELINE r3: exit 0, 26.9 s, 1,081 tokens, 5 reads (own workdir), 0 skill reads.
+- TREATMENT r1: exit 0, 101.9 s, 1,117 tokens, 0 tool events -> skill retrieval NOT
+  OBSERVED -> INVALID (not scored). Raw sha F4653405...
+- TREATMENT r2: exit 0, 22.1 s, 1,492 tokens, 0 tool events -> INVALID (not scored).
+- TREATMENT r3: exit 0, 41.2 s, 2,623 tokens (over 1,500 limit), 6 reads incl.
+  skill\SKILL.md and skill\references\system-design-checklist.md (both completed,
+  returned content in raw tool outputs; invocation check in normalized text) -> VALID.
+
+Prompt: base hash 61BBE276... both conditions; condition shown only by a trailing
+harness instruction sentence (empty-dir vs read-skill-files), recorded verbatim in
+each metadata JSON. Agent config hash identical (F0018FD5...). No timeouts.
+Serving model identity: NOT VERIFIED (session metadata recorded client-side only).

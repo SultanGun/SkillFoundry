@@ -1,0 +1,17 @@
+# SkillFoundry line-ending policy (Sprint 9 proposal; no Git initialized yet)
+# LF everywhere for text. Evaluation manifests/hashes assume LF; do not let
+# platform autocrlf rewrite evidence files on checkout.
+* text=auto eol=lf
+
+# Skill packages and docs: LF text
+*.md   text eol=lf
+*.json text eol=lf
+*.tsv  text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+*.py   text eol=lf
+
+# Evidence payloads: preserve byte-exactness for hash verification
+*.jsonl binary
+*.db     binary
+*.pyc    binary
